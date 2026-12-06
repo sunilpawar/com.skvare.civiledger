@@ -23,26 +23,43 @@ class CRM_Civiledger_BAO_CardExpiryTracker {
    * @return array  Keys: expired[], expiring_soon[], expiring_later[]
    */
   public static function runCheck(array $filters = []): array {
-    $rows = self::getAllExpiringCards($filters);
-
-    $expired = $expiringSoon = $expiringLater = [];
-    foreach ($rows as $row) {
-      $d = (int) $row['days_remaining'];
-      if ($d < 0) {
-        $expired[] = $row;
-      }
-      elseif ($d <= 30) {
-        $expiringSoon[] = $row;
-      }
-      else {
-        $expiringLater[] = $row;
-      }
-    }
-
+    // Each bucket is queried separately with its own 500-row cap, so long-expired
+    // cards cannot crowd the "expiring soon" / "later" buckets out of a shared limit.
     return [
-      'expired'        => $expired,
-      'expiring_soon'  => $expiringSoon,
-      'expiring_later' => $expiringLater,
+      'expired'        => self::getBucket($filters, 'days_remaining < 0', 'days_remaining DESC'),
+      'expiring_soon'  => self::getBucket($filters, 'days_remaining BETWEEN 0 AND 30', 'days_remaining ASC'),
+      'expiring_later' => self::getBucket($filters, 'days_remaining > 30', 'days_remaining ASC'),
+    ];
+  }
+
+  /**
+   * Per-bucket series count and frequency-adjusted MRR over the full result set.
+   *
+   * @return array {counts: {expired, expiring_soon, expiring_later}, mrr: {...same keys}}
+   */
+  public static function getSummary(array $filters = []): array {
+    [$sql, $params] = self::buildCardsSql($filters);
+    $mrr = CRM_Civiledger_BAO_Utils::monthlyValueSql('t');
+    $row = CRM_Core_DAO::executeQuery("
+      SELECT COALESCE(SUM(t.days_remaining < 0), 0)                                        AS n_expired,
+             COALESCE(SUM(t.days_remaining BETWEEN 0 AND 30), 0)                           AS n_soon,
+             COALESCE(SUM(t.days_remaining > 30), 0)                                       AS n_later,
+             COALESCE(SUM(CASE WHEN t.days_remaining < 0 THEN {$mrr} END), 0)              AS m_expired,
+             COALESCE(SUM(CASE WHEN t.days_remaining BETWEEN 0 AND 30 THEN {$mrr} END), 0) AS m_soon,
+             COALESCE(SUM(CASE WHEN t.days_remaining > 30 THEN {$mrr} END), 0)             AS m_later
+      FROM ({$sql}) t
+    ", $params)->fetchAll()[0] ?? [];
+    return [
+      'counts' => [
+        'expired'        => (int) ($row['n_expired'] ?? 0),
+        'expiring_soon'  => (int) ($row['n_soon'] ?? 0),
+        'expiring_later' => (int) ($row['n_later'] ?? 0),
+      ],
+      'mrr' => [
+        'expired'        => round((float) ($row['m_expired'] ?? 0), 2),
+        'expiring_soon'  => round((float) ($row['m_soon'] ?? 0), 2),
+        'expiring_later' => round((float) ($row['m_later'] ?? 0), 2),
+      ],
     ];
   }
 
@@ -76,7 +93,18 @@ class CRM_Civiledger_BAO_CardExpiryTracker {
   // Internal
   // -----------------------------------------------------------------------
 
-  private static function getAllExpiringCards(array $filters): array {
+  private static function getBucket(array $filters, string $bucketCondition, string $orderBy): array {
+    [$sql, $params] = self::buildCardsSql($filters);
+    $rows = CRM_Core_DAO::executeQuery(
+      "SELECT * FROM ({$sql}) t WHERE {$bucketCondition} ORDER BY {$orderBy} LIMIT 500", $params
+    )->fetchAll();
+    return self::addUrls($rows);
+  }
+
+  /**
+   * Cards on active (not Completed/Cancelled/Failed) series expiring within the window.
+   */
+  private static function buildCardsSql(array $filters): array {
     [$where, $params] = self::buildWhere($filters);
     $daysWindow = max(1, (int) ($filters['days_window'] ?? 90));
 
@@ -103,17 +131,14 @@ class CRM_Civiledger_BAO_CardExpiryTracker {
       INNER JOIN civicrm_payment_token pt    ON pt.id = cr.payment_token_id
       LEFT  JOIN civicrm_email e             ON e.contact_id = ct.id AND e.is_primary = 1
       LEFT  JOIN civicrm_payment_processor pp ON pp.id = cr.payment_processor_id
-      WHERE cr.contribution_status_id NOT IN (3, 4) -- Cancelled, Failed
+      WHERE cr.contribution_status_id NOT IN (1, 3, 4) -- Completed, Cancelled, Failed
+        AND cr.is_test = 0
         AND cr.cancel_date IS NULL
         AND pt.expiry_date IS NOT NULL
         AND LAST_DAY(pt.expiry_date) <= DATE_ADD(CURDATE(), INTERVAL {$daysWindow} DAY)
         {$where}
-      ORDER BY days_remaining ASC
-      LIMIT 500
     ";
-
-    $rows = CRM_Core_DAO::executeQuery($sql, $params)->fetchAll();
-    return self::addUrls($rows);
+    return [$sql, $params];
   }
 
   private static function buildWhere(array $filters): array {

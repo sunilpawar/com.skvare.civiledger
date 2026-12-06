@@ -2,7 +2,7 @@
 <div class="civiledger-wrap">
   <div class="civiledger-header">
     <h1><i class="crm-i fa-users"></i> Soft Credit Integrity Check</h1>
-    <p>Flags contributions where the sum of soft credits exceeds the hard contribution amount.</p>
+    <p>Flags contributions where a single contact is soft-credited more than the hard contribution amount. Several contacts each receiving full credit (e.g. household and individual) is normal and is not flagged.</p>
   </div>
 
   {* Filters *}
@@ -66,7 +66,7 @@
             <th>Date</th>
             <th>Status</th>
             <th class="text-right">Hard Amount</th>
-            <th class="text-right">Soft Credit Total</th>
+            <th class="text-right">Max Credit to One Contact</th>
             <th class="text-right">Over-Credit</th>
             <th># Soft Credits</th>
             <th>Actions</th>
@@ -90,7 +90,7 @@
                 </span>
               </td>
               <td class="text-right">{$row.contribution_amount|crmMoney}</td>
-              <td class="text-right text-red">{$row.soft_credit_total|crmMoney}</td>
+              <td class="text-right text-red">{$row.max_contact_credit|crmMoney}</td>
               <td class="text-right">
                 <span class="sc-excess-badge">+{$row.over_credit_amount|crmMoney}</span>
               </td>
@@ -184,7 +184,7 @@ document.addEventListener('DOMContentLoaded', function () {
           tension: 0.3
         },
         {
-          label: 'Soft Credit Total',
+          label: 'Max Credit to One Contact',
           data: soft,
           borderColor: 'rgba(255, 153, 0, 1)',
           backgroundColor: 'rgba(255, 153, 0, 0.08)',

@@ -27,19 +27,10 @@ class CRM_Civiledger_Page_RefundIntegrityChecker extends CRM_Core_Page {
     }
     unset($row);
 
-    $summary = [
-      'no_reversal'       => count($results['no_reversal']),
-      'amount_mismatch'   => count($results['amount_mismatch']),
-      'orphaned_reversal' => count($results['orphaned_reversal']),
-    ];
-    $summary['total'] = array_sum($summary);
-
-    // Dollar totals per category for the summary banner
-    $totals = [
-      'no_reversal'       => array_sum(array_column($results['no_reversal'],       'total_amount')),
-      'amount_mismatch'   => array_sum(array_column($results['amount_mismatch'],   'gap_amount')),
-      'orphaned_reversal' => array_sum(array_column($results['orphaned_reversal'], 'total_reversed')),
-    ];
+    // Counts and totals over the full result sets; detail lists are capped at 500 rows.
+    $agg     = CRM_Civiledger_BAO_RefundIntegrityChecker::getSummary($filters);
+    $summary = $agg['counts'];
+    $totals  = $agg['totals'];
 
     $financialTypes = CRM_Contribute_BAO_Contribution::buildOptions('financial_type_id');
 

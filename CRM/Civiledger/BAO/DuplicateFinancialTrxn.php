@@ -7,10 +7,13 @@
  * This is the footprint of a double IPN callback that each created their own trxn row
  * for the same payment event.
  *
- * Detection: GROUP BY (contribution_id, from_financial_account_id, to_financial_account_id,
- * total_amount, trxn_id, status_id) WHERE COUNT > 1.
- * Groups are excluded when the contribution already has a reversal row (total_amount < 0,
- * is_payment = 1) for the same trxn_id — that pattern is an account correction, not a double IPN.
+ * Detection: GROUP BY (contribution_id, total_amount, trxn_id, status_id) WHERE COUNT > 1,
+ * for payment trxns with a non-empty processor trxn_id. Accounts are deliberately NOT part of
+ * the key: double IPNs often post one row from AR and the other from NULL, or to different
+ * asset accounts, for the same processor charge.
+ * A group is only reported when the contribution's payments actually net to MORE than its
+ * total_amount. That excludes reversal + re-post pairs (+X, -X, +X), account corrections and
+ * legitimate instalments, which all net to the contribution total.
  * The lowest ft.id in each surviving group is treated as the original; all others are candidates
  * for deletion.
  *
@@ -37,7 +40,7 @@ class CRM_Civiledger_BAO_DuplicateFinancialTrxn {
       2 => [$dateTo   . ' 23:59:59', 'String'],
     ];
 
-    // Step 1 — find every (contribution, from_account, to_account, amount, trxn_id, status_id) group with 2+ rows.
+    // Step 1 — find every (contribution, amount, trxn_id, status_id) group with 2+ rows on an over-paid contribution.
     $groupSql = "
       SELECT
         c.id                                                    AS contribution_id,
@@ -46,8 +49,6 @@ class CRM_Civiledger_BAO_DuplicateFinancialTrxn {
         c.receive_date                                          AS contribution_date,
         c.total_amount                                          AS contribution_amount,
         ftype.name                                              AS financial_type_name,
-        ft.from_financial_account_id,
-        ft.to_financial_account_id,
         ft.total_amount                                         AS trxn_amount,
         ft.trxn_id,
         ft.status_id,
@@ -69,21 +70,10 @@ class CRM_Civiledger_BAO_DuplicateFinancialTrxn {
             )
       WHERE c.is_test = 0
         AND c.receive_date BETWEEN %1 AND %2
-      GROUP BY c.id, ft.from_financial_account_id, ft.to_financial_account_id, ft.total_amount, ft.trxn_id, ft.status_id
+        AND ft.trxn_id IS NOT NULL AND ft.trxn_id <> ''
+        AND " . self::overpaidSql('c') . "
+      GROUP BY c.id, ft.total_amount, ft.trxn_id, ft.status_id
       HAVING COUNT(ft.id) > 1
-        AND NOT EXISTS (
-          SELECT 1
-          FROM civicrm_financial_trxn ft2
-          JOIN civicrm_entity_financial_trxn eft2
-            ON  eft2.financial_trxn_id = ft2.id
-            AND eft2.entity_table      = 'civicrm_contribution'
-            AND eft2.entity_id         = c.id
-          WHERE (ft2.trxn_id                  <=> ft.trxn_id)
-            AND (ft2.from_financial_account_id <=> ft.from_financial_account_id)
-            AND (ft2.to_financial_account_id   <=> ft.to_financial_account_id)
-            AND ft2.total_amount < 0
-            AND ft2.is_payment   = 1
-        )
       ORDER BY c.receive_date DESC
     ";
 
@@ -131,10 +121,10 @@ class CRM_Civiledger_BAO_DuplicateFinancialTrxn {
       ORDER BY eft.entity_id ASC, ft.trxn_id ASC, ft.status_id ASC, ft.id ASC
     ";
 
-    // Index detail rows by contribution_id → from_account:to_account:amount:trxn_id:status_id → [rows]
+    // Index detail rows by contribution_id → amount:trxn_id:status_id → [rows]
     $trxnIndex = [];
     foreach (CRM_Core_DAO::executeQuery($trxnSql)->fetchAll() as $row) {
-      $key = $row['from_financial_account_id'] . ':' . $row['to_financial_account_id'] . ':' . $row['total_amount'] . ':' . $row['trxn_id'] . ':' . $row['status_id'];
+      $key = $row['total_amount'] . ':' . $row['trxn_id'] . ':' . $row['status_id'];
       $trxnIndex[(int) $row['contribution_id']][$key][] = $row;
     }
 
@@ -142,14 +132,15 @@ class CRM_Civiledger_BAO_DuplicateFinancialTrxn {
     $sets = [];
     foreach ($groups as $g) {
       $cid    = (int) $g['contribution_id'];
-      $key    = $g['from_financial_account_id'] . ':' . $g['to_financial_account_id'] . ':' . $g['trxn_amount'] . ':' . $g['trxn_id'] . ':' . $g['status_id'];
+      $key    = $g['trxn_amount'] . ':' . $g['trxn_id'] . ':' . $g['status_id'];
       $rows   = $trxnIndex[$cid][$key] ?? [];
       if (count($rows) < 2) {
         continue; // already resolved or data mismatch — skip
       }
 
       // Lowest id = original; everything else = duplicate candidate.
-      $minId = min(array_column($rows, 'id'));
+      // fetchAll() returns strings: cast, or the strict comparison below never matches.
+      $minId = (int) min(array_column($rows, 'id'));
       $trxns = [];
       foreach ($rows as $r) {
         $trxns[] = [
@@ -219,18 +210,37 @@ class CRM_Civiledger_BAO_DuplicateFinancialTrxn {
       return ['success' => FALSE, 'message' => ts('Transaction is not linked to this contribution.')];
     }
 
-    // Fetch the trxn_id and status_id for this row so we can find siblings.
+    // Fetch the trxn_id, status_id and amount for this row so we can find siblings.
     $trxnRow = CRM_Core_DAO::executeQuery(
-      "SELECT trxn_id, status_id FROM civicrm_financial_trxn WHERE id = %1",
+      "SELECT trxn_id, status_id, total_amount, is_payment FROM civicrm_financial_trxn WHERE id = %1",
       [1 => [$ftId, 'Integer']]
     )->fetchAll();
     if (empty($trxnRow)) {
       return ['success' => FALSE, 'message' => ts('Transaction not found.')];
     }
-    $trxnId  = $trxnRow[0]['trxn_id'];
+    $trxnId   = $trxnRow[0]['trxn_id'];
     $statusId = (int) $trxnRow[0]['status_id'];
+    $amount   = (float) $trxnRow[0]['total_amount'];
+    if ($trxnId === NULL || $trxnId === '' || !(int) $trxnRow[0]['is_payment']) {
+      return ['success' => FALSE, 'message' => ts('Only payment transactions with a processor transaction ID can be removed as duplicates.')];
+    }
 
-    // Find all siblings (same contribution, same trxn_id, same status_id, is_payment=1).
+    // Refuse unless removing this row still leaves the contribution fully paid
+    // (net payments - this amount >= total_amount): a duplicate is surplus by definition.
+    $excess = (float) CRM_Core_DAO::singleValueQuery(
+      "SELECT COALESCE(SUM(ft.total_amount), 0) - MAX(c.total_amount)
+       FROM civicrm_contribution c
+       JOIN civicrm_entity_financial_trxn eft
+         ON eft.entity_table = 'civicrm_contribution' AND eft.entity_id = c.id
+       JOIN civicrm_financial_trxn ft ON ft.id = eft.financial_trxn_id AND ft.is_payment = 1
+       WHERE c.id = %1",
+      [1 => [$contributionId, 'Integer']]
+    );
+    if ($excess + 0.01 < $amount) {
+      return ['success' => FALSE, 'message' => ts('Contribution payments do not exceed its total by this amount — this transaction is not a surplus duplicate.')];
+    }
+
+    // Find all siblings (same contribution, trxn_id, status_id and amount, is_payment=1).
     $siblings = CRM_Core_DAO::executeQuery(
       "SELECT ft.id
        FROM civicrm_financial_trxn ft
@@ -240,11 +250,13 @@ class CRM_Civiledger_BAO_DuplicateFinancialTrxn {
          AND eft.entity_id         = %1
        WHERE ft.trxn_id   = %2
          AND ft.status_id = %3
+         AND ABS(ft.total_amount - %4) < 0.005
          AND ft.is_payment = 1",
       [
         1 => [$contributionId, 'Integer'],
         2 => [$trxnId,         'String'],
         3 => [$statusId,       'Integer'],
+        4 => [$amount,         'Float'],
       ]
     )->fetchAll();
 
@@ -312,27 +324,28 @@ class CRM_Civiledger_BAO_DuplicateFinancialTrxn {
            AND eft.entity_id    = c.id
          WHERE c.is_test = 0
            AND c.receive_date BETWEEN %1 AND %2
-         GROUP BY c.id, ft.from_financial_account_id, ft.to_financial_account_id, ft.total_amount, ft.trxn_id, ft.status_id
+           AND ft.trxn_id IS NOT NULL AND ft.trxn_id <> ''
+           AND " . self::overpaidSql('c') . "
+         GROUP BY c.id, ft.total_amount, ft.trxn_id, ft.status_id
          HAVING COUNT(ft.id) > 1
-           AND NOT EXISTS (
-             SELECT 1
-             FROM civicrm_financial_trxn ft2
-             JOIN civicrm_entity_financial_trxn eft2
-               ON  eft2.financial_trxn_id = ft2.id
-               AND eft2.entity_table      = 'civicrm_contribution'
-               AND eft2.entity_id         = c.id
-             WHERE (ft2.trxn_id                  <=> ft.trxn_id)
-               AND (ft2.from_financial_account_id <=> ft.from_financial_account_id)
-               AND (ft2.to_financial_account_id   <=> ft.to_financial_account_id)
-               AND ft2.total_amount < 0
-               AND ft2.is_payment   = 1
-           )
        ) grouped",
       [
         1 => [$dateFrom . ' 00:00:00', 'String'],
         2 => [$dateTo   . ' 23:59:59', 'String'],
       ]
     );
+  }
+
+  /**
+   * SQL condition: the contribution's payment trxns net to more than its total_amount.
+   */
+  private static function overpaidSql(string $alias): string {
+    return "(
+      SELECT COALESCE(SUM(fto.total_amount), 0)
+      FROM civicrm_entity_financial_trxn efto
+      JOIN civicrm_financial_trxn fto ON fto.id = efto.financial_trxn_id AND fto.is_payment = 1
+      WHERE efto.entity_table = 'civicrm_contribution' AND efto.entity_id = {$alias}.id
+    ) > {$alias}.total_amount + 0.01";
   }
 
 }

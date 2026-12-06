@@ -365,12 +365,14 @@ class CRM_Civiledger_BAO_AuditTrail {
       LEFT JOIN civicrm_contact con ON con.id = al.actor_id
       WHERE (al.entity_type = 'contribution' AND al.entity_id = %1)
          OR (al.entity_type = 'financial_trxn'
-             AND al.detail LIKE %2)
+             AND al.detail REGEXP %2)
       ORDER BY al.logged_at DESC
     ";
+    // contribution_id may be stored as a JSON number or a quoted string; the
+    // trailing non-digit stops 7200 from matching 720081.
     $rows = CRM_Core_DAO::executeQuery($sql, [
       1 => [$contributionId, 'Integer'],
-      2 => ['%"contribution_id":' . $contributionId . '%', 'String'],
+      2 => ['"contribution_id":"?' . (int) $contributionId . '[^0-9]', 'String'],
     ])->fetchAll();
 
     // Decode detail JSON and batch-lookup account names for CORRECTION entries.

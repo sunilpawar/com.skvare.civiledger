@@ -16,6 +16,34 @@ class CRM_Civiledger_BAO_MismatchDetector {
    * @return array
    */
   public static function detect(array $filters = []): array {
+    $sql = self::buildMismatchSql($filters) . "
+      ORDER BY c.receive_date DESC
+      LIMIT 500
+    ";
+
+    $rows = CRM_Core_DAO::executeQuery($sql)->fetchAll();
+
+    // Tag each row with what's wrong
+    foreach ($rows as &$row) {
+      $row['issues'] = [];
+      if ($row['line_item_diff'] > 0.01) {
+        $row['issues'][] = 'Line items do not match contribution total';
+      }
+      if ($row['financial_item_diff'] > 0.01) {
+        $row['issues'][] = 'Financial items do not match contribution total';
+      }
+      if ($row['trxn_diff'] > 0.01) {
+        $row['issues'][] = 'Payments recorded do not match contribution total';
+      }
+    }
+
+    return $rows;
+  }
+
+  /**
+   * Build the mismatch query (no ORDER BY / LIMIT) shared by detect() and getSummary().
+   */
+  private static function buildMismatchSql(array $filters): string {
     $where = self::buildWhere($filters);
     $whereC2 = str_replace('c.', 'c2.', $where); // for the subquery joins
     $whereC3 = str_replace('c.', 'c3.', $where); // for the subquery joins
@@ -85,52 +113,28 @@ class CRM_Civiledger_BAO_MismatchDetector {
       HAVING line_item_diff > 0.01
           OR financial_item_diff > 0.01
           OR trxn_diff > 0.01
-      ORDER BY c.receive_date DESC
-      LIMIT 500
     ";
-
-    $rows = CRM_Core_DAO::executeQuery($sql)->fetchAll();
-
-    // Tag each row with what's wrong
-    foreach ($rows as &$row) {
-      $row['issues'] = [];
-      if ($row['line_item_diff'] > 0.01) {
-        $row['issues'][] = 'Line items do not match contribution total';
-      }
-      if ($row['financial_item_diff'] > 0.01) {
-        $row['issues'][] = 'Financial items do not match contribution total';
-      }
-      if ($row['trxn_diff'] > 0.01) {
-        $row['issues'][] = 'Payments recorded do not match contribution total';
-      }
-    }
-
-    return $rows;
+    return $sql;
   }
 
   /**
    * Get a summary count grouped by type of mismatch.
    */
   public static function getSummary(array $filters = []): array {
-    $rows = self::detect($filters);
-    $summary = [
-      'total' => count($rows),
-      'line_item_mismatch' => 0,
-      'financial_item_mismatch' => 0,
-      'trxn_mismatch' => 0,
+    // Aggregate over the full mismatch set — detect() is capped at 500 rows for display.
+    $row = CRM_Core_DAO::executeQuery("
+      SELECT COUNT(*)                       AS total,
+             COALESCE(SUM(line_item_diff      > 0.01), 0) AS line_item_mismatch,
+             COALESCE(SUM(financial_item_diff > 0.01), 0) AS financial_item_mismatch,
+             COALESCE(SUM(trxn_diff           > 0.01), 0) AS trxn_mismatch
+      FROM (" . self::buildMismatchSql($filters) . ") m
+    ")->fetchAll()[0] ?? [];
+    return [
+      'total' => (int) ($row['total'] ?? 0),
+      'line_item_mismatch' => (int) ($row['line_item_mismatch'] ?? 0),
+      'financial_item_mismatch' => (int) ($row['financial_item_mismatch'] ?? 0),
+      'trxn_mismatch' => (int) ($row['trxn_mismatch'] ?? 0),
     ];
-    foreach ($rows as $row) {
-      if ($row['line_item_diff'] > 0.01) {
-        $summary['line_item_mismatch']++;
-      }
-      if ($row['financial_item_diff'] > 0.01) {
-        $summary['financial_item_mismatch']++;
-      }
-      if ($row['trxn_diff'] > 0.01) {
-        $summary['trxn_mismatch']++;
-      }
-    }
-    return $summary;
   }
 
   /**

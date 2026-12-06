@@ -37,6 +37,8 @@ class CRM_Civiledger_BAO_IntegrityChecker {
    */
   public static function getSummaryCounts(array $filters = []): array {
     [$where, $params] = self::buildWhereClause('c', $filters);
+    [$orphanWhere, $orphanParams] = self::buildTrxnDateClause($filters);
+    $trxnExpected = CRM_Civiledger_BAO_Utils::trxnExpectedSql('c');
 
     $summary = [
       'missing_line_items' => (int) CRM_Core_DAO::singleValueQuery(
@@ -55,7 +57,7 @@ class CRM_Civiledger_BAO_IntegrityChecker {
         "SELECT COUNT(DISTINCT c.id) FROM civicrm_contribution c
          LEFT JOIN civicrm_entity_financial_trxn eft
            ON eft.entity_table = 'civicrm_contribution' AND eft.entity_id = c.id
-         WHERE eft.id IS NULL AND c.contribution_status_id = 1 AND c.is_test = 0 $where", $params),
+         WHERE eft.id IS NULL AND $trxnExpected AND c.is_test = 0 $where", $params),
 
       'missing_financial_item_link' => (int) CRM_Core_DAO::singleValueQuery(
         "SELECT COUNT(DISTINCT fi.id) FROM civicrm_contribution c
@@ -64,16 +66,18 @@ class CRM_Civiledger_BAO_IntegrityChecker {
            ON fi.entity_table = 'civicrm_line_item' AND fi.entity_id = li.id
          LEFT JOIN civicrm_entity_financial_trxn eft
            ON eft.entity_table = 'civicrm_financial_item' AND eft.entity_id = fi.id
-         WHERE eft.id IS NULL AND c.contribution_status_id = 1 AND c.is_test = 0 $where", $params),
+         WHERE eft.id IS NULL AND $trxnExpected AND c.is_test = 0 $where", $params),
 
       'orphaned_financial_trxn' => (int) CRM_Core_DAO::singleValueQuery(
         "SELECT COUNT(DISTINCT ft.id) FROM civicrm_financial_trxn ft
          LEFT JOIN civicrm_entity_financial_trxn eft ON eft.financial_trxn_id = ft.id
-         WHERE eft.id IS NULL"),
+         WHERE eft.id IS NULL $orphanWhere", $orphanParams),
     ];
 
-    $summary['missing_eft_financial_item'] = $summary['missing_financial_item_link'];
+    // Total of distinct issue categories — computed before adding the
+    // backward-compatible alias below so it is not counted twice.
     $summary['total'] = array_sum($summary);
+    $summary['missing_eft_financial_item'] = $summary['missing_financial_item_link'];
     return $summary;
   }
 
@@ -149,6 +153,7 @@ class CRM_Civiledger_BAO_IntegrityChecker {
    */
   public static function getMissingContributionTrxnLink(array $filters = []): array {
     [$where, $params] = self::buildWhereClause('c', $filters);
+    $trxnExpected = CRM_Civiledger_BAO_Utils::trxnExpectedSql('c');
     $sql = "
       SELECT c.id AS contribution_id,
              c.total_amount,
@@ -168,6 +173,7 @@ class CRM_Civiledger_BAO_IntegrityChecker {
           SELECT id FROM civicrm_option_group WHERE name = 'contribution_status'
         )
       WHERE eft.id IS NULL
+        AND $trxnExpected
         AND c.is_test = 0
         $where
       ORDER BY c.receive_date DESC
@@ -183,6 +189,7 @@ class CRM_Civiledger_BAO_IntegrityChecker {
    */
   public static function getMissingFinancialItemLink(array $filters = []): array {
     [$where, $params] = self::buildWhereClause('c', $filters);
+    $trxnExpected = CRM_Civiledger_BAO_Utils::trxnExpectedSql('c');
     $sql = "
       SELECT c.id AS contribution_id,
              c.total_amount,
@@ -203,6 +210,7 @@ class CRM_Civiledger_BAO_IntegrityChecker {
       LEFT JOIN civicrm_entity_financial_trxn eft
         ON eft.entity_table = 'civicrm_financial_item' AND eft.entity_id = fi.id
       WHERE eft.id IS NULL
+        AND $trxnExpected
         AND c.is_test = 0
         $where
       ORDER BY c.receive_date DESC
@@ -215,16 +223,7 @@ class CRM_Civiledger_BAO_IntegrityChecker {
    * Issue 5: Financial transactions with no entity link at all (orphaned).
    */
   public static function getOrphanedFinancialTrxn(array $filters = []): array {
-    $params = [];
-    $dateWhere = '';
-    if (!empty($filters['date_from'])) {
-      $dateWhere .= " AND ft.trxn_date >= %1";
-      $params[1] = [$filters['date_from'], 'String'];
-    }
-    if (!empty($filters['date_to'])) {
-      $dateWhere .= " AND ft.trxn_date <= %2";
-      $params[2] = [$filters['date_to'], 'String'];
-    }
+    [$dateWhere, $params] = self::buildTrxnDateClause($filters);
     $sql = "
       SELECT ft.id AS financial_trxn_id,
              ft.total_amount,
@@ -253,14 +252,17 @@ class CRM_Civiledger_BAO_IntegrityChecker {
   /** Alias: runAll() → runCheck() */
   public static function runAll(array $filters = []): array {
     $results = self::runCheck($filters);
+    // Counts come from uncapped COUNT queries; the detail lists are capped at 500 rows.
+    $counts = self::getSummaryCounts($filters);
     $results['summary'] = [
-      'missing_line_items' => count($results['missing_line_items']),
-      'missing_financial_items' => count($results['missing_financial_items']),
-      'missing_contribution_trxn_link' => count($results['missing_contribution_trxn_link']),
-      'missing_financial_item_trxn_link' => count($results['missing_financial_item_link']),
-      'missing_financial_item' => count($results['missing_financial_items']),
-      'orphaned_financial_trxn' => count($results['orphaned_financial_trxn']),
+      'missing_line_items' => $counts['missing_line_items'],
+      'missing_financial_items' => $counts['missing_financial_items'],
+      'missing_contribution_trxn_link' => $counts['missing_contribution_trxn_link'],
+      'missing_financial_item_trxn_link' => $counts['missing_financial_item_link'],
+      'missing_financial_item' => $counts['missing_financial_items'],
+      'orphaned_financial_trxn' => $counts['orphaned_financial_trxn'],
     ];
+    $results['total_issues'] = $counts['total'];
     // Merge renamed key for templates
     $results['missing_financial_item_trxn_link'] = $results['missing_financial_item_link'];
     return $results;
@@ -294,6 +296,7 @@ class CRM_Civiledger_BAO_IntegrityChecker {
       LEFT JOIN civicrm_entity_financial_trxn eft
         ON eft.entity_table = 'civicrm_contribution' AND eft.entity_id = c.id
       WHERE eft.id IS NULL
+        AND " . CRM_Civiledger_BAO_Utils::trxnExpectedSql('c') . "
         AND c.is_test = 0
       ORDER BY c.id DESC
       LIMIT $limit
@@ -327,6 +330,24 @@ class CRM_Civiledger_BAO_IntegrityChecker {
       $params[$i++] = [(int) $filters['status_id'], 'Integer'];
     }
 
+    return [$where, $params];
+  }
+
+  /**
+   * Date filter on civicrm_financial_trxn.trxn_date (alias ft), full-day bounds.
+   */
+  private static function buildTrxnDateClause(array $filters): array {
+    $where = '';
+    $params = [];
+    $i = 1;
+    if (!empty($filters['date_from'])) {
+      $where .= " AND ft.trxn_date >= %$i";
+      $params[$i++] = [$filters['date_from'] . ' 00:00:00', 'String'];
+    }
+    if (!empty($filters['date_to'])) {
+      $where .= " AND ft.trxn_date <= %$i";
+      $params[$i++] = [$filters['date_to'] . ' 23:59:59', 'String'];
+    }
     return [$where, $params];
   }
 

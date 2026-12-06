@@ -63,7 +63,7 @@ Routes are defined in `xml/Menu/civiledger.xml`. All routes are under `/civicrm/
 
 ### Database
 
-Four custom tables are installed via `sql/auto_install.sql`:
+Four custom tables are installed via `sql/auto_install.sql` (existing installs get them via `upgrade_1001`–`upgrade_1003` in `CRM/Civiledger/Upgrader.php`) and dropped by `sql/auto_uninstall.sql`; `Upgrader::uninstall()` also deletes the `civiledger_*` settings:
 
 - **`civicrm_civiledger_correction_log`** — audit record for each account correction (who/when/why/before/after account IDs)
 - **`civicrm_civiledger_audit_log`** — hash-chained immutable log; every CiviLedger write operation appends a row with `entry_hash` (SHA-256 of its own fields) and `prev_hash` (hash of previous row); verifiable by `BAO/AuditLog::verifyChain()`
@@ -96,6 +96,11 @@ All BAO queries read from core CiviCRM financial tables (`civicrm_contribution`,
 - `formatMoney($amount, $currency)` — currency formatting
 - `logAction($action, $contributionId, $detail, $userId)` — writes to `civicrm_log`
 - `getContributionUrl()`, `getAuditTrailUrl()` — URL builders
+- `monthStart()` / `monthEnd()` — overflow-safe "N months ago" boundaries
+- `contributionStatusId()` / `recurStatusId()` — status values by machine name
+- `trxnExpectedSql()` — statuses that must have a contribution-side financial_trxn (Completed, Partially paid, Refunded, pay-later Pending)
+- `monthlyValueSql()` — frequency-normalised monthly value of a recurring series
+- `reportableTrxnSql()` — excludes test-contribution trxns and Account Correction REVERSAL-/CORRECTION- pairs from income/refund figures
 
 ### SQL Conventions
 
@@ -125,10 +130,20 @@ Defined in `civiledger.php`:
 
 ### Non-Deductible Amount Resolution (TaxMapping)
 
-When computing deductible/non-deductible amounts, all three TaxMapping functions (`getSummary`, `getByFinancialType`, `getMonthlyBreakdown`) use the same three-branch fallback:
+All TaxMapping queries include only **Completed**, non-test contributions (`buildContribWhere()`); Pending, Failed, Cancelled, Refunded and recurring Template rows are not tax-receiptable.
 
-1. `li.non_deductible_amount > 0` → use line item value directly
-2. All line items have `non_deductible_amount = 0` but `c.non_deductible_amount > 0` → distribute proportionally: `(li.line_total / c.total_amount) * c.non_deductible_amount`
-3. No line items at all → use `c.non_deductible_amount`
+`getSummary` uses `COALESCE(NULLIF(SUM(li.non_deductible_amount), 0), c.non_deductible_amount, 0)` per contribution. `getByFinancialType` and `getMonthlyBreakdown` split that same value across line items via `lineNonDeductibleSql()`:
 
-This ensures `getByFinancialType` and `getMonthlyBreakdown` totals always match `getSummary`.
+1. No line items → `c.non_deductible_amount`
+2. Line items carry a non-zero total → each line item's own `non_deductible_amount`
+3. Line items all 0 but `c.non_deductible_amount <> 0` (positive or negative) → `c.non_deductible_amount * li.line_total / SUM(li.line_total)` (equal split when the line-item total is 0)
+
+Because the shares in branch 3 are taken from the line-item total (not `c.total_amount`), the per-line values always sum to the `getSummary` value.
+
+### Summary counts vs. detail lists
+
+Detail lists are capped at `LIMIT 500` for display. Summary counts and totals must never be derived from those capped lists — each BAO builds its SQL once (without `LIMIT`) and wraps it in `SELECT COUNT(*) / SUM(...) FROM (...)` for the summary (see `MismatchDetector::getSummary()`, `RecurringHealthMonitor::getCounts()`, `RefundIntegrityChecker::getSummary()`).
+
+### Month arithmetic
+
+Use `CRM_Civiledger_BAO_Utils::monthStart($n)` / `monthEnd($n)` for "N months ago". `date('Y-m-01', strtotime("-N months"))` overflows on the 29th–31st and duplicates/skips months.

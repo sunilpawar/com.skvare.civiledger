@@ -63,7 +63,8 @@ class CRM_Civiledger_BAO_TaxMapping {
       FROM civicrm_contribution c
       JOIN  civicrm_financial_type ft        ON ft.id  = c.financial_type_id
       LEFT JOIN (
-        SELECT contribution_id, SUM(non_deductible_amount) AS li_non_ded
+        SELECT contribution_id, SUM(non_deductible_amount) AS li_non_ded,
+               SUM(line_total) AS li_line_total, COUNT(*) AS li_count
         FROM   civicrm_line_item
         WHERE  contribution_id IS NOT NULL
         GROUP  BY contribution_id
@@ -108,21 +109,7 @@ class CRM_Civiledger_BAO_TaxMapping {
           c.id                                                               AS cid,
           li.id                                                              AS liid,
           COALESCE(li.line_total, c.total_amount)                            AS line_total,
-          CASE
-            -- Line item has its own non-deductible value — use it directly
-            WHEN li.id IS NOT NULL AND li.non_deductible_amount > 0
-              THEN li.non_deductible_amount
-            -- All line items for this contribution have 0 but contribution-level is set
-            -- — distribute proportionally across line items
-            WHEN li.id IS NOT NULL
-                 AND COALESCE(li_totals.li_non_ded, 0) = 0
-                 AND c.non_deductible_amount > 0
-              THEN (li.line_total / NULLIF(c.total_amount, 0)) * c.non_deductible_amount
-            -- No line items at all — use contribution-level value
-            WHEN li.id IS NULL
-              THEN COALESCE(c.non_deductible_amount, 0)
-            ELSE 0
-          END                                                                AS non_ded,
+          " . self::lineNonDeductibleSql() . "                               AS non_ded,
           CASE WHEN li.id IS NOT NULL AND li.non_deductible_amount > li.line_total
                THEN 1 ELSE 0 END                                            AS has_issue
         FROM civicrm_contribution c
@@ -130,7 +117,8 @@ class CRM_Civiledger_BAO_TaxMapping {
         LEFT JOIN civicrm_line_item  li    ON li.contribution_id = c.id
         LEFT JOIN civicrm_financial_type li_ft ON li_ft.id = li.financial_type_id
         LEFT JOIN (
-          SELECT contribution_id, SUM(non_deductible_amount) AS li_non_ded
+          SELECT contribution_id, SUM(non_deductible_amount) AS li_non_ded,
+                 SUM(line_total) AS li_line_total, COUNT(*) AS li_count
           FROM   civicrm_line_item
           WHERE  contribution_id IS NOT NULL
           GROUP  BY contribution_id
@@ -182,7 +170,8 @@ class CRM_Civiledger_BAO_TaxMapping {
       JOIN  civicrm_financial_type ft  ON ft.id  = c.financial_type_id
       JOIN  civicrm_contact         con ON con.id = c.contact_id
       LEFT JOIN (
-        SELECT contribution_id, SUM(non_deductible_amount) AS li_non_ded
+        SELECT contribution_id, SUM(non_deductible_amount) AS li_non_ded,
+               SUM(line_total) AS li_line_total, COUNT(*) AS li_count
         FROM   civicrm_line_item
         WHERE  contribution_id IS NOT NULL
         GROUP  BY contribution_id
@@ -265,49 +254,29 @@ class CRM_Civiledger_BAO_TaxMapping {
    */
   public static function getMonthlyBreakdown(int $months = 12): array {
     $rows = [];
+    $nonDed = self::lineNonDeductibleSql();
+    $completed = CRM_Civiledger_BAO_Utils::contributionStatusId('Completed');
     for ($i = $months - 1; $i >= 0; $i--) {
-      $start = date('Y-m-01', strtotime("-{$i} months"));
-      $end   = date('Y-m-t',  strtotime("-{$i} months"));
-      $label = date('M Y',    strtotime($start));
+      $start = CRM_Civiledger_BAO_Utils::monthStart($i);
+      $end   = CRM_Civiledger_BAO_Utils::monthEnd($i);
+      $label = date('M Y', strtotime($start));
 
       $row = CRM_Core_DAO::executeQuery(
         "SELECT
-           COALESCE(SUM(
-             CASE
-               WHEN li.id IS NOT NULL AND li.non_deductible_amount > 0
-                 THEN li.non_deductible_amount
-               WHEN li.id IS NOT NULL
-                    AND COALESCE(li_totals.li_non_ded, 0) = 0
-                    AND c.non_deductible_amount > 0
-                 THEN (li.line_total / NULLIF(c.total_amount, 0)) * c.non_deductible_amount
-               WHEN li.id IS NULL
-                 THEN COALESCE(c.non_deductible_amount, 0)
-               ELSE 0
-             END
-           ), 0) AS non_deductible,
+           COALESCE(SUM({$nonDed}), 0)                                AS non_deductible,
            COALESCE(SUM(COALESCE(li.line_total, c.total_amount)), 0)
-             - COALESCE(SUM(
-                 CASE
-                   WHEN li.id IS NOT NULL AND li.non_deductible_amount > 0
-                     THEN li.non_deductible_amount
-                   WHEN li.id IS NOT NULL
-                        AND COALESCE(li_totals.li_non_ded, 0) = 0
-                        AND c.non_deductible_amount > 0
-                     THEN (li.line_total / NULLIF(c.total_amount, 0)) * c.non_deductible_amount
-                   WHEN li.id IS NULL
-                     THEN COALESCE(c.non_deductible_amount, 0)
-                   ELSE 0
-                 END
-               ), 0)                                                 AS deductible
+             - COALESCE(SUM({$nonDed}), 0)                            AS deductible
          FROM civicrm_contribution c
          LEFT JOIN civicrm_line_item li ON li.contribution_id = c.id
          LEFT JOIN (
-           SELECT contribution_id, SUM(non_deductible_amount) AS li_non_ded
+           SELECT contribution_id, SUM(non_deductible_amount) AS li_non_ded,
+                  SUM(line_total) AS li_line_total, COUNT(*) AS li_count
            FROM   civicrm_line_item
            WHERE  contribution_id IS NOT NULL
            GROUP  BY contribution_id
          ) li_totals ON li_totals.contribution_id = c.id
          WHERE c.is_test = 0
+           AND c.contribution_status_id = {$completed}
            AND c.receive_date BETWEEN %1 AND %2",
         [
           1 => [$start . ' 00:00:00', 'String'],
@@ -327,12 +296,41 @@ class CRM_Civiledger_BAO_TaxMapping {
   // -----------------------------------------------------------------------
 
   /**
+   * Per-line-item non-deductible amount (aliases c, li, li_totals). Summed over a
+   * contribution's line items it always equals the getSummary() value
+   * COALESCE(NULLIF(li_non_ded, 0), c.non_deductible_amount, 0):
+   *   1. No line items              → contribution-level value
+   *   2. Line items carry a value   → each line item's own value
+   *   3. Line items all 0, contribution-level set (positive or negative)
+   *                                 → split by each line's share of the line-item total
+   *                                   (equal split when that total is 0)
+   */
+  private static function lineNonDeductibleSql(): string {
+    return "CASE
+            WHEN li.id IS NULL
+              THEN COALESCE(c.non_deductible_amount, 0)
+            WHEN COALESCE(li_totals.li_non_ded, 0) <> 0
+              THEN li.non_deductible_amount
+            WHEN COALESCE(c.non_deductible_amount, 0) <> 0
+              THEN c.non_deductible_amount * COALESCE(
+                     li.line_total / NULLIF(li_totals.li_line_total, 0),
+                     1.0 / li_totals.li_count)
+            ELSE 0
+          END";
+  }
+
+  /**
    * Build the contribution-level WHERE clause.
    * $tableAlias is 'c' by default; use when the primary table is civicrm_line_item
    * and civicrm_contribution is joined as 'c'.
    */
   private static function buildContribWhere($dateFrom, $dateTo, string $tableAlias = 'c'): array {
-    $conds  = ["{$tableAlias}.is_test = 0"];
+    // Only Completed contributions are tax-receiptable; Pending, Failed, Cancelled,
+    // Refunded and recurring Template rows must not inflate deductible totals.
+    $conds  = [
+      "{$tableAlias}.is_test = 0",
+      "{$tableAlias}.contribution_status_id = " . CRM_Civiledger_BAO_Utils::contributionStatusId('Completed'),
+    ];
     $params = [];
     $i      = 1;
     if ($dateFrom) {

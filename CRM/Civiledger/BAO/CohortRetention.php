@@ -17,8 +17,8 @@ class CRM_Civiledger_BAO_CohortRetention {
    *                        max_months (int), financial_type_id (int|'')
    */
   public static function buildMatrix(array $filters): array {
-    $cohortFrom = !empty($filters['cohort_from']) ? $filters['cohort_from'] : date('Y-m', strtotime('-18 months'));
-    $cohortTo   = !empty($filters['cohort_to'])   ? $filters['cohort_to']   : date('Y-m', strtotime('-2 months'));
+    $cohortFrom = !empty($filters['cohort_from']) ? $filters['cohort_from'] : substr(CRM_Civiledger_BAO_Utils::monthStart(18), 0, 7);
+    $cohortTo   = !empty($filters['cohort_to'])   ? $filters['cohort_to']   : substr(CRM_Civiledger_BAO_Utils::monthStart(2), 0, 7);
     $maxMonths  = min((int) ($filters['max_months'] ?? 12), 24);
 
     // Safe integer injection for optional financial type (not user-typed string)

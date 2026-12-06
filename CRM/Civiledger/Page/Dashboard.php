@@ -19,7 +19,8 @@ class CRM_Civiledger_Page_Dashboard extends CRM_Core_Page {
     $integritySummary = CRM_Civiledger_BAO_IntegrityChecker::getSummary();
     $mismatchCounts = CRM_Civiledger_BAO_MismatchDetector::getMismatchCounts();
 
-    $totalIssues = array_sum($integritySummary) + array_sum($mismatchCounts);
+    // Both summaries already carry a 'total' (plus alias keys), so array_sum() would double count.
+    $totalIssues = (int) $integritySummary['total'] + (int) $mismatchCounts['total'];
     $healthScore = $totalIssues === 0 ? 'good' : ($totalIssues < 10 ? 'warning' : 'critical');
 
     $this->assign('dateFrom', $dateFrom);

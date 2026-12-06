@@ -26,11 +26,65 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
     ];
   }
 
+  /**
+   * Issue counts over the full result sets (the detail lists are capped at 500 rows).
+   */
+  public static function getCounts(array $filters = []): array {
+    $counts = [];
+    foreach ([
+      'overdue_series'      => self::overdueSql($filters),
+      'stuck_in_progress'   => self::stuckSql($filters),
+      'unresolved_failures' => self::unresolvedFailuresSql($filters),
+      'orphaned'            => self::orphanedSql($filters),
+      'amount_drift'        => self::amountDriftSql($filters),
+    ] as $key => [$sql, $params]) {
+      $counts[$key] = (int) CRM_Core_DAO::singleValueQuery("SELECT COUNT(*) FROM ({$sql}) t", $params);
+    }
+    return $counts;
+  }
+
+  /**
+   * Days-overdue buckets over every overdue series (not just the 500 displayed).
+   */
+  public static function getOverdueBucketCounts(array $filters = []): array {
+    [$sql, $params] = self::overdueSql($filters);
+    $row = CRM_Core_DAO::executeQuery("
+      SELECT COALESCE(SUM(days_overdue <= 7), 0)                       AS b1,
+             COALESCE(SUM(days_overdue BETWEEN 8 AND 30), 0)           AS b2,
+             COALESCE(SUM(days_overdue BETWEEN 31 AND 90), 0)          AS b3,
+             COALESCE(SUM(days_overdue > 90), 0)                       AS b4
+      FROM ({$sql}) t
+    ", $params)->fetchAll()[0] ?? [];
+    return [
+      '1–7d'   => (int) ($row['b1'] ?? 0),
+      '8–30d'  => (int) ($row['b2'] ?? 0),
+      '31–90d' => (int) ($row['b3'] ?? 0),
+      '90d+'   => (int) ($row['b4'] ?? 0),
+    ];
+  }
+
+  /**
+   * Count and total monthly value of every series that missed $month (uncapped).
+   */
+  public static function getMissedExpectedSummary(string $month): array {
+    [$sql, $params] = self::missedExpectedSql($month);
+    $row = CRM_Core_DAO::executeQuery(
+      "SELECT COUNT(*) AS n, COALESCE(SUM(monthly_value), 0) AS total FROM ({$sql}) t", $params
+    )->fetchAll()[0] ?? [];
+    return ['count' => (int) ($row['n'] ?? 0), 'total' => (float) ($row['total'] ?? 0)];
+  }
+
   // -----------------------------------------------------------------------
   // Issue 1: Overdue Series
   // -----------------------------------------------------------------------
 
   public static function getOverdueSeries(array $filters = []): array {
+    [$sql, $params] = self::overdueSql($filters);
+    $sql .= ' LIMIT 500';
+    return self::addRecurUrl(CRM_Core_DAO::executeQuery($sql, $params)->fetchAll());
+  }
+
+  private static function overdueSql(array $filters): array {
     [$where, $params] = self::buildWhere('cr', $filters);
     $sql = "
       SELECT
@@ -94,9 +148,8 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
                WHEN 'year'  THEN DATE_ADD(MAX(c.receive_date), INTERVAL cr.frequency_interval YEAR)
              END < NOW()
       ORDER BY days_overdue DESC
-      LIMIT 500
     ";
-    return self::addRecurUrl(CRM_Core_DAO::executeQuery($sql, $params)->fetchAll());
+    return [$sql, $params];
   }
 
   // -----------------------------------------------------------------------
@@ -104,6 +157,12 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
   // -----------------------------------------------------------------------
 
   public static function getStuckInProgress(array $filters = []): array {
+    [$sql, $params] = self::stuckSql($filters);
+    $sql .= ' LIMIT 500';
+    return self::addRecurUrl(CRM_Core_DAO::executeQuery($sql, $params)->fetchAll());
+  }
+
+  private static function stuckSql(array $filters): array {
     [$where, $params] = self::buildWhere('cr', $filters);
     $sql = "
       SELECT
@@ -129,6 +188,7 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
       LEFT  JOIN civicrm_contribution c
                ON c.contribution_recur_id = cr.id
               AND c.contribution_status_id = 1
+              AND c.is_test = 0
       WHERE cr.installments > 0
         AND cr.contribution_status_id = 5
         {$where}
@@ -136,9 +196,8 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
                ct.id, ct.display_name
       HAVING completed_count >= cr.installments
       ORDER BY cr.start_date DESC
-      LIMIT 500
     ";
-    return self::addRecurUrl(CRM_Core_DAO::executeQuery($sql, $params)->fetchAll());
+    return [$sql, $params];
   }
 
   // -----------------------------------------------------------------------
@@ -146,6 +205,12 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
   // -----------------------------------------------------------------------
 
   public static function getUnresolvedFailures(array $filters = []): array {
+    [$sql, $params] = self::unresolvedFailuresSql($filters);
+    $sql .= ' LIMIT 500';
+    return self::addRecurUrl(CRM_Core_DAO::executeQuery($sql, $params)->fetchAll());
+  }
+
+  private static function unresolvedFailuresSql(array $filters): array {
     [$where, $params] = self::buildWhere('cr', $filters);
     $sql = "
       SELECT
@@ -168,17 +233,16 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
               AND cs.option_group_id = (
                     SELECT id FROM civicrm_option_group WHERE name = 'contribution_recur_status'
                   )
-      INNER JOIN civicrm_contribution c ON c.contribution_recur_id = cr.id
-      WHERE cr.contribution_status_id NOT IN (3)
+      INNER JOIN civicrm_contribution c ON c.contribution_recur_id = cr.id AND c.is_test = 0
+      WHERE cr.contribution_status_id NOT IN (1, 3)
         {$where}
       GROUP BY cr.id, cr.amount, cr.currency, cr.contribution_status_id,
                ct.id, ct.display_name
       HAVING last_failure_date IS NOT NULL
-         AND (last_success_date IS NULL OR last_failure_date > last_success_date)
+         AND (last_success_date IS NULL OR DATE(last_failure_date) > DATE(last_success_date))
       ORDER BY last_failure_date DESC
-      LIMIT 500
     ";
-    return self::addRecurUrl(CRM_Core_DAO::executeQuery($sql, $params)->fetchAll());
+    return [$sql, $params];
   }
 
   // -----------------------------------------------------------------------
@@ -186,6 +250,12 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
   // -----------------------------------------------------------------------
 
   public static function getOrphanedRecurring(array $filters = []): array {
+    [$sql, $params] = self::orphanedSql($filters);
+    $sql .= ' LIMIT 500';
+    return self::addRecurUrl(CRM_Core_DAO::executeQuery($sql, $params)->fetchAll());
+  }
+
+  private static function orphanedSql(array $filters): array {
     [$where, $params] = self::buildWhere('cr', $filters);
     $sql = "
       SELECT
@@ -210,12 +280,12 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
                   )
       LEFT  JOIN civicrm_contribution c ON c.contribution_recur_id = cr.id
       WHERE c.id IS NULL
-        AND cr.contribution_status_id NOT IN (3, 4)
+        AND cr.contribution_status_id NOT IN (1, 3, 4)
+        AND cr.is_test = 0
         {$where}
       ORDER BY cr.start_date DESC
-      LIMIT 500
     ";
-    return self::addRecurUrl(CRM_Core_DAO::executeQuery($sql, $params)->fetchAll());
+    return [$sql, $params];
   }
 
   // -----------------------------------------------------------------------
@@ -223,6 +293,17 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
   // -----------------------------------------------------------------------
 
   public static function getAmountDrift(array $filters = []): array {
+    [$sql, $params] = self::amountDriftSql($filters);
+    $sql .= ' LIMIT 500';
+    $rows = CRM_Core_DAO::executeQuery($sql, $params)->fetchAll();
+    foreach ($rows as &$row) {
+      $row['recur_url'] = self::buildRecurUrl((int) $row['recur_id'], (int) $row['contact_id']);
+      $row['contribution_url'] = CRM_Civiledger_BAO_Utils::getContributionUrl((int) $row['contribution_id']);
+    }
+    return $rows;
+  }
+
+  private static function amountDriftSql(array $filters): array {
     [$where, $params] = self::buildWhere('cr', $filters);
     $sql = "
       SELECT
@@ -245,20 +326,15 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
       LEFT  JOIN civicrm_option_value cs
                ON cs.value = cr.contribution_status_id
               AND cs.option_group_id = (
-                    SELECT id FROM civicrm_option_group WHERE name = 'contribution_status'
+                    SELECT id FROM civicrm_option_group WHERE name = 'contribution_recur_status'
                   )
       WHERE c.contribution_status_id = 1
+        AND c.is_test = 0
         AND ABS(c.total_amount - cr.amount) > 0.01
         {$where}
       ORDER BY drift_amount DESC, c.receive_date DESC
-      LIMIT 500
     ";
-    $rows = CRM_Core_DAO::executeQuery($sql, $params)->fetchAll();
-    foreach ($rows as &$row) {
-      $row['recur_url'] = self::buildRecurUrl((int) $row['recur_id'], (int) $row['contact_id']);
-      $row['contribution_url'] = CRM_Civiledger_BAO_Utils::getContributionUrl((int) $row['contribution_id']);
-    }
-    return $rows;
+    return [$sql, $params];
   }
 
   // -----------------------------------------------------------------------
@@ -291,11 +367,16 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
 
   /**
    * Monthly expected MRR vs. actual collected from recurring series — last N months.
-   * Expected = SUM(cr.amount) for all active recurring series in that month.
+   * Expected = frequency-normalised monthly value (yearly / 12, weekly * 52 / 12, ...)
+   *            of every series active during that month. A series that has since
+   *            ended, been cancelled or failed still counts for the months before
+   *            its end/cancel date.
    * Actual   = SUM(contribution.total_amount) for completed recurring contributions.
    */
   public static function getMonthlyExpectedVsActual(int $months = 12): array {
-    $dateFrom = date('Y-m-01', strtotime("-{$months} months"));
+    $dateFrom = CRM_Civiledger_BAO_Utils::monthStart($months - 1);
+    $monthlyValue = CRM_Civiledger_BAO_Utils::monthlyValueSql('cr');
+    $endedStatuses = CRM_Civiledger_BAO_Utils::recurStatusIdList(['Completed', 'Cancelled', 'Failed']);
 
     // Actual in one query
     $actualRows = CRM_Core_DAO::executeQuery("
@@ -304,6 +385,7 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
       FROM   civicrm_contribution c
       WHERE  c.contribution_recur_id IS NOT NULL
         AND  c.contribution_status_id = 1
+        AND  c.is_test = 0
         AND  c.receive_date >= %1
       GROUP  BY DATE_FORMAT(c.receive_date, '%Y-%m')
     ", [1 => [$dateFrom . ' 00:00:00', 'String']])->fetchAll();
@@ -315,18 +397,21 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
 
     $labels = $expected = $actual = [];
     for ($i = $months - 1; $i >= 0; $i--) {
-      $monthStart = date('Y-m-01', strtotime("-{$i} months"));
-      $monthEnd = date('Y-m-t', strtotime("-{$i} months"));
-      $label = date('Y-m', strtotime("-{$i} months"));
+      $monthStart = CRM_Civiledger_BAO_Utils::monthStart($i);
+      $monthEnd = CRM_Civiledger_BAO_Utils::monthEnd($i);
+      $label = substr($monthStart, 0, 7);
 
+      // Ended series without an end/cancel date fall back to modified_date as their end.
       $exp = (float) CRM_Core_DAO::singleValueQuery("
-        SELECT COALESCE(SUM(cr.amount), 0)
+        SELECT COALESCE(SUM({$monthlyValue}), 0)
         FROM   civicrm_contribution_recur cr
-        WHERE  cr.start_date <= %1
+        WHERE  cr.is_test = 0
+          AND  cr.start_date <= %1
           AND  (cr.end_date    IS NULL OR cr.end_date    >= %2)
           AND  (cr.cancel_date IS NULL OR cr.cancel_date >= %2)
-          AND  cr.contribution_status_id NOT IN (3, 4)
-      ", [1 => [$monthEnd, 'String'], 2 => [$monthStart, 'String']]);
+          AND  (cr.contribution_status_id NOT IN ({$endedStatuses})
+                OR COALESCE(cr.cancel_date, cr.end_date, cr.modified_date) >= %2)
+      ", [1 => [$monthEnd . ' 23:59:59', 'String'], 2 => [$monthStart . ' 00:00:00', 'String']]);
 
       $labels[] = $label;
       $expected[] = round($exp, 2);
@@ -341,7 +426,7 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
    * Only returns processors with >= 5 total recurring contributions.
    */
   public static function getFailureRateByProcessor(array $filters = []): array {
-    $dateFrom = date('Y-m-01', strtotime('-12 months'));
+    $dateFrom = CRM_Civiledger_BAO_Utils::monthStart(11);
     $rows = CRM_Core_DAO::executeQuery("
       SELECT
         COALESCE(pp.name, 'Unknown / Direct') AS processor_name,
@@ -355,6 +440,7 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
       INNER  JOIN civicrm_contribution_recur cr ON cr.id = c.contribution_recur_id
       LEFT   JOIN civicrm_payment_processor pp  ON pp.id = cr.payment_processor_id
       WHERE  c.receive_date >= %1
+        AND  c.is_test = 0
       GROUP  BY COALESCE(pp.name, 'Unknown / Direct')
       HAVING total_count >= 5
       ORDER  BY failure_rate DESC
@@ -367,7 +453,7 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
    * Returns labels + Chart.js-ready datasets (solid line = success, dashed = failed).
    */
   public static function getMonthlyByProcessor(int $months = 12): array {
-    $dateFrom = date('Y-m-01', strtotime("-{$months} months"));
+    $dateFrom = CRM_Civiledger_BAO_Utils::monthStart($months - 1);
 
     $rows = CRM_Core_DAO::executeQuery("
       SELECT
@@ -386,7 +472,7 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
     // Build ordered month label list
     $labels = [];
     for ($i = $months - 1; $i >= 0; $i--) {
-      $labels[] = date('Y-m', strtotime("-{$i} months"));
+      $labels[] = substr(CRM_Civiledger_BAO_Utils::monthStart($i), 0, 7);
     }
 
     // Index rows by processor → month
@@ -454,8 +540,21 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
    * @param string $month  Y-m format, e.g. '2026-04'
    */
   public static function getMissedExpectedSeries(string $month): array {
+    [$sql, $params] = self::missedExpectedSql($month);
+    $sql .= ' LIMIT 500';
+
+    $rows = CRM_Core_DAO::executeQuery($sql, $params)->fetchAll();
+
+    return self::addRecurUrl($rows);
+  }
+
+  private static function missedExpectedSql(string $month): array {
     $monthStart = $month . '-01';
     $monthEnd   = date('Y-m-t', strtotime($monthStart));
+    $params = [
+      1 => [$monthStart . ' 00:00:00', 'String'],
+      2 => [$monthEnd   . ' 23:59:59', 'String'],
+    ];
 
     $sql = "
       SELECT
@@ -472,13 +571,7 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
         COALESCE(ANY_VALUE(pp.name), 'Unknown / Direct')             AS processor_name,
         MAX(c_prev.receive_date)                                      AS last_payment_date,
         COUNT(c_month.id)                                             AS paid_this_month,
-        CASE cr.frequency_unit
-          WHEN 'month' THEN cr.amount / cr.frequency_interval
-          WHEN 'year'  THEN cr.amount / (cr.frequency_interval * 12.0)
-          WHEN 'week'  THEN cr.amount * 52.0 / (12.0 * cr.frequency_interval)
-          WHEN 'day'   THEN cr.amount * 365.0 / (12.0 * cr.frequency_interval)
-          ELSE cr.amount
-        END                                                           AS monthly_value
+        " . CRM_Civiledger_BAO_Utils::monthlyValueSql('cr') . "      AS monthly_value
       FROM  civicrm_contribution_recur cr
       INNER JOIN civicrm_contact ct         ON ct.id = cr.contact_id AND ct.is_deleted = 0
       LEFT  JOIN civicrm_payment_processor pp ON pp.id = cr.payment_processor_id
@@ -496,6 +589,7 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
                  AND c_month.contribution_status_id = 1
                  AND c_month.receive_date BETWEEN %1 AND %2
       WHERE cr.contribution_status_id IN (2, 5)
+        AND cr.is_test = 0
         AND cr.cancel_date IS NULL
         AND cr.start_date <= %2
         AND (cr.end_date IS NULL OR cr.end_date >= %1)
@@ -504,15 +598,8 @@ class CRM_Civiledger_BAO_RecurringHealthMonitor {
                ct.id, ct.display_name
       HAVING paid_this_month = 0
       ORDER BY monthly_value DESC
-      LIMIT 500
     ";
-
-    $rows = CRM_Core_DAO::executeQuery($sql, [
-      1 => [$monthStart . ' 00:00:00', 'String'],
-      2 => [$monthEnd   . ' 23:59:59', 'String'],
-    ])->fetchAll();
-
-    return self::addRecurUrl($rows);
+    return [$sql, $params];
   }
 
   // -----------------------------------------------------------------------

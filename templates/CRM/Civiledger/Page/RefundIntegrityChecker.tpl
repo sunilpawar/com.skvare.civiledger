@@ -106,7 +106,7 @@
       {if $summary.amount_mismatch > 0}
         <span class="rhm-badge rhm-badge-orange" style="margin-left:8px">{$totals.amount_mismatch|crmMoney} total gap</span>
       {/if}
-      <span class="help-tip" title="A reversal transaction exists but its total doesn't match the original contribution amount. Positive gap = partially refunded. Negative gap = over-refunded.">?</span>
+      <span class="help-tip" title="The contribution is Refunded but its payment transactions do not net to zero. Positive gap = partially refunded (money still held). Negative gap = over-refunded.">?</span>
     </h2>
     <div id="ri-mismatch-body">
       {if $results.amount_mismatch}
@@ -161,17 +161,17 @@
         <span class="rhm-caret">▼</span>
       </button>
       <span class="issue-count {if $summary.orphaned_reversal > 0}count-bad{else}count-ok{/if}">{$summary.orphaned_reversal}</span>
-      Orphaned Reversal — negative transaction without Refunded status
+      Orphaned Reversal — reversal leaves payments out of line with status
       {if $summary.orphaned_reversal > 0}
         <span class="rhm-badge rhm-badge-yellow" style="margin-left:8px">{$totals.orphaned_reversal|crmMoney} reversed</span>
       {/if}
-      <span class="help-tip" title="A negative financial transaction exists linked to this contribution, but the contribution status is not Refunded. The ledger shows a reversal that CiviCRM doesn't acknowledge.">?</span>
+      <span class="help-tip" title="A negative payment transaction exists on a contribution that is not Refunded, and the net of its payments does not match its status (Completed = full amount, Cancelled/Failed = 0). Reversal + re-post pairs that net to the full amount are not flagged.">?</span>
     </h2>
     <div id="ri-orphaned-body">
       {if $results.orphaned_reversal}
         <p class="rhm-chart-note" style="margin-bottom:10px">
-          These contributions have a negative financial transaction in the ledger (reversal was posted) but the contribution status was never updated to Refunded.
-          The donor record shows the original payment as still successful, creating a reporting inconsistency.
+          These contributions have a reversal in the ledger, and the net of their payments no longer matches their status
+          (e.g. a Completed contribution whose payments net to less than the full amount). Update the status or correct the transactions.
         </p>
         <table class="civiledger-table">
           <thead>
@@ -182,6 +182,7 @@
               <th>Current Status</th>
               <th class="text-right">Original Amount</th>
               <th class="text-right">Total Reversed</th>
+              <th class="text-right">Net Paid</th>
               <th class="text-right">Reversal Trxns</th>
               <th>Latest Reversal</th>
               <th>Contribution Date</th>
@@ -196,6 +197,7 @@
                 <td><span class="contrib-status-badge contrib-status-{$row.contribution_status_id}">{$row.status_label|default:'—'}</span></td>
                 <td class="text-right">{$row.original_amount|crmMoney:$row.currency}</td>
                 <td class="text-right text-red">{$row.total_reversed|crmMoney:$row.currency}</td>
+                <td class="text-right">{$row.net_paid|crmMoney:$row.currency}</td>
                 <td class="text-right">{$row.reversal_count}</td>
                 <td>{$row.latest_reversal_date|crmDate}</td>
                 <td>{$row.receive_date|crmDate}</td>

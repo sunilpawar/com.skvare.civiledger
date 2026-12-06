@@ -37,13 +37,14 @@ class CRM_Civiledger_Upgrader extends \CRM_Extension_Upgrader_Base {
   // }
 
   /**
-   * Example: Run an external SQL script when the module is uninstalled.
+   * Remove CiviLedger settings on uninstall.
    *
-   * Note that if a file is present sql\auto_uninstall that will run regardless of this hook.
+   * Tables are dropped by sql/auto_uninstall.sql (run automatically after this
+   * method); the scheduled job is a managed entity with cleanup=always.
    */
-  // public function uninstall(): void {
-  //   $this->executeSqlFile('sql/my_uninstall.sql');
-  // }
+  public function uninstall(): void {
+    CRM_Core_DAO::executeQuery("DELETE FROM civicrm_setting WHERE name LIKE 'civiledger\\_%'");
+  }
 
   /**
    * Example: Run a simple query when a module is enabled.
@@ -58,6 +59,29 @@ class CRM_Civiledger_Upgrader extends \CRM_Extension_Upgrader_Base {
   // public function disable(): void {
   //   CRM_Core_DAO::executeQuery('UPDATE foo SET is_active = 0 WHERE bar = "whiz"');
   // }
+
+  /**
+   * Tables added after the first release. auto_install.sql creates all of them on a
+   * fresh install (and the revision is then set to the latest), so these only run on
+   * existing installs; every statement is CREATE TABLE IF NOT EXISTS.
+   */
+  public function upgrade_1001(): bool {
+    $this->ctx->log->info('Applying CiviLedger update 1001: repair log table');
+    $this->executeSqlFile('sql/upgrade_1001.sql');
+    return TRUE;
+  }
+
+  public function upgrade_1002(): bool {
+    $this->ctx->log->info('Applying CiviLedger update 1002: audit log table');
+    $this->executeSqlFile('sql/upgrade_1002.sql');
+    return TRUE;
+  }
+
+  public function upgrade_1003(): bool {
+    $this->ctx->log->info('Applying CiviLedger update 1003: period lock table');
+    $this->executeSqlFile('sql/upgrade_1003.sql');
+    return TRUE;
+  }
 
   /**
    * Example: Run a couple simple queries.

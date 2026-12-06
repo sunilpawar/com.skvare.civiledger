@@ -50,18 +50,12 @@ class CRM_Civiledger_Page_CardExpiryTracker extends CRM_Core_Page {
       unset($row);
     }
 
-    $summary = [
-      'expired'        => count($results['expired']),
-      'expiring_soon'  => count($results['expiring_soon']),
-      'expiring_later' => count($results['expiring_later']),
-    ];
+    // Counts and MRR over every affected series; the bucket lists are capped at 500 rows each.
+    $agg = CRM_Civiledger_BAO_CardExpiryTracker::getSummary($filters);
+    $summary = $agg['counts'];
     $summary['total'] = array_sum($summary);
 
-    $mrrAtRisk = [
-      'expired'        => CRM_Civiledger_BAO_CardExpiryTracker::sumMrr($results['expired']),
-      'expiring_soon'  => CRM_Civiledger_BAO_CardExpiryTracker::sumMrr($results['expiring_soon']),
-      'expiring_later' => CRM_Civiledger_BAO_CardExpiryTracker::sumMrr($results['expiring_later']),
-    ];
+    $mrrAtRisk = $agg['mrr'];
     $mrrAtRisk['total'] = round(
       $mrrAtRisk['expired'] + $mrrAtRisk['expiring_soon'] + $mrrAtRisk['expiring_later'],
       2
@@ -93,7 +87,7 @@ class CRM_Civiledger_Page_CardExpiryTracker extends CRM_Core_Page {
     $interval = (int) $row['frequency_interval'];
     $unit     = $row['frequency_unit'];
     if ($interval === 1) {
-      return ucfirst($unit) . 'ly';
+      return ['day' => 'Daily', 'week' => 'Weekly', 'month' => 'Monthly', 'year' => 'Yearly'][$unit] ?? ucfirst($unit) . 'ly';
     }
     return 'Every ' . $interval . ' ' . $unit . 's';
   }

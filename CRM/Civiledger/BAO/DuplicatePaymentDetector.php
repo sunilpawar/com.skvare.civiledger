@@ -11,6 +11,10 @@
  *   total_amount, payment_instrument_id) whose receive_date values are within
  *   the time window. Pairs are then merged into sets via union-find so that
  *   triple or quadruple fires are represented as a single set.
+ *
+ *   Pairs that are provably distinct payments are excluded: both carry a check
+ *   number and the numbers differ, or the two gifts soft-credit different
+ *   contacts (e.g. one donor sponsoring several people with equal gifts).
  */
 class CRM_Civiledger_BAO_DuplicatePaymentDetector {
 
@@ -63,7 +67,8 @@ class CRM_Civiledger_BAO_DuplicatePaymentDetector {
         AND c2.payment_instrument_id = c1.payment_instrument_id
         AND c2.financial_type_id     = c1.financial_type_id
         AND c2.id > c1.id
-        AND ABS(TIMESTAMPDIFF(MINUTE, c1.receive_date, c2.receive_date)) <= %3
+        AND ABS(TIMESTAMPDIFF(SECOND, c1.receive_date, c2.receive_date)) <= %3 * 60
+        AND " . self::distinctPaymentExclusionSql() . "
       JOIN civicrm_contact ct        ON ct.id  = c1.contact_id
       JOIN civicrm_financial_type ft ON ft.id  = c1.financial_type_id
       LEFT JOIN civicrm_option_value ov
@@ -92,6 +97,7 @@ class CRM_Civiledger_BAO_DuplicatePaymentDetector {
     $groups   = [];   // gid → [id, ...]
     $memberOf = [];   // id  → gid
     $setMeta  = [];   // gid → header metadata
+    $nextGid  = 0;    // monotonically increasing: count($groups) would reuse ids after a merge unset()
 
     foreach ($pairs as $pair) {
       $id1 = (int) $pair['id1'];
@@ -109,7 +115,7 @@ class CRM_Civiledger_BAO_DuplicatePaymentDetector {
       $g2 = $memberOf[$id2] ?? NULL;
 
       if ($g1 === NULL && $g2 === NULL) {
-        $gid            = count($groups);
+        $gid            = $nextGid++;
         $groups[$gid]   = [$id1, $id2];
         $memberOf[$id1] = $gid;
         $memberOf[$id2] = $gid;
@@ -407,11 +413,15 @@ class CRM_Civiledger_BAO_DuplicatePaymentDetector {
          ON  c2.contact_id            = c1.contact_id
          AND c2.total_amount          = c1.total_amount
          AND c2.payment_instrument_id = c1.payment_instrument_id
+         AND c2.financial_type_id     = c1.financial_type_id
          AND c2.id > c1.id
-         AND ABS(TIMESTAMPDIFF(MINUTE, c1.receive_date, c2.receive_date)) <= %3
+         AND ABS(TIMESTAMPDIFF(SECOND, c1.receive_date, c2.receive_date)) <= %3 * 60
+         AND " . self::distinctPaymentExclusionSql() . "
        WHERE c1.contribution_status_id = 1
          AND c2.contribution_status_id = 1
          AND c1.is_test = 0
+         AND c2.is_test = 0
+         AND c1.total_amount > 0
          AND c1.receive_date BETWEEN %1 AND %2",
       [
         1 => [$dateFrom . ' 00:00:00', 'String'],
@@ -419,6 +429,19 @@ class CRM_Civiledger_BAO_DuplicatePaymentDetector {
         3 => [$window,                  'Integer'],
       ]
     );
+  }
+
+  /**
+   * SQL condition (aliases c1, c2) that is FALSE when the pair is provably two
+   * different payments: differing check numbers, or different soft-credit recipients.
+   */
+  private static function distinctPaymentExclusionSql(): string {
+    return "NOT (COALESCE(c1.check_number, '') <> '' AND COALESCE(c2.check_number, '') <> ''
+                 AND c1.check_number <> c2.check_number)
+        AND (SELECT COALESCE(GROUP_CONCAT(DISTINCT s1.contact_id ORDER BY s1.contact_id), '')
+             FROM civicrm_contribution_soft s1 WHERE s1.contribution_id = c1.id)
+          = (SELECT COALESCE(GROUP_CONCAT(DISTINCT s2.contact_id ORDER BY s2.contact_id), '')
+             FROM civicrm_contribution_soft s2 WHERE s2.contribution_id = c2.id)";
   }
 
 }

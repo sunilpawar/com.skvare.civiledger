@@ -20,18 +20,13 @@ class CRM_Civiledger_Page_RecurringHealthMonitor extends CRM_Core_Page {
       'frequency_unit'        => CRM_Utils_Request::retrieve('frequency_unit', 'String') ?: '',
       'payment_instrument_id' => CRM_Utils_Request::retrieve('payment_instrument_id', 'Integer') ?: '',
       'status_id'             => CRM_Utils_Request::retrieve('status_id', 'Integer') ?: '',
-      'gap_month'             => CRM_Utils_Request::retrieve('gap_month', 'String') ?: date('Y-m', strtotime('-1 month')),
+      'gap_month'             => CRM_Utils_Request::retrieve('gap_month', 'String') ?: substr(CRM_Civiledger_BAO_Utils::monthStart(1), 0, 7),
     ];
 
     $results = CRM_Civiledger_BAO_RecurringHealthMonitor::runCheck($filters);
 
-    $summary = [
-      'overdue_series' => count($results['overdue_series']),
-      'stuck_in_progress' => count($results['stuck_in_progress']),
-      'unresolved_failures' => count($results['unresolved_failures']),
-      'orphaned' => count($results['orphaned']),
-      'amount_drift' => count($results['amount_drift']),
-    ];
+    // Counts over the full result sets; the detail lists in $results are capped at 500 rows.
+    $summary = CRM_Civiledger_BAO_RecurringHealthMonitor::getCounts($filters);
     $summary['total'] = array_sum($summary);
 
     // Chart 1 — Issue Distribution Doughnut
@@ -42,7 +37,7 @@ class CRM_Civiledger_Page_RecurringHealthMonitor extends CRM_Core_Page {
     $monthly = CRM_Civiledger_BAO_RecurringHealthMonitor::getMonthlyExpectedVsActual(12);
 
     // Chart 3 — Days overdue buckets
-    $buckets = CRM_Civiledger_BAO_RecurringHealthMonitor::getOverdueBuckets($results['overdue_series']);
+    $buckets = CRM_Civiledger_BAO_RecurringHealthMonitor::getOverdueBucketCounts($filters);
     $bucketLabels = array_keys($buckets);
     $bucketData = array_values($buckets);
 
@@ -59,10 +54,12 @@ class CRM_Civiledger_Page_RecurringHealthMonitor extends CRM_Core_Page {
 
     // Gap analysis — active series with no payment in gap_month
     $gapRows        = CRM_Civiledger_BAO_RecurringHealthMonitor::getMissedExpectedSeries($filters['gap_month']);
-    $gapMissedTotal = array_sum(array_column($gapRows, 'monthly_value'));
+    $gapSummary     = CRM_Civiledger_BAO_RecurringHealthMonitor::getMissedExpectedSummary($filters['gap_month']);
+    $gapMissedTotal = $gapSummary['total'];
 
     $paymentInstruments = CRM_Contribute_BAO_Contribution::buildOptions('payment_instrument_id');
-    $statusOptions = CRM_Contribute_BAO_Contribution::buildOptions('contribution_status_id');
+    // The filter applies to civicrm_contribution_recur.contribution_status_id (recur status group).
+    $statusOptions = CRM_Contribute_BAO_ContributionRecur::buildOptions('contribution_status_id');
 
     // Core data
     $this->assign('filters', $filters);
@@ -74,7 +71,7 @@ class CRM_Civiledger_Page_RecurringHealthMonitor extends CRM_Core_Page {
     $this->assign('hasProcessorChart',     count($processorRows) >= 2);
     $this->assign('hasProcessorLineChart', !empty($procMonthly['datasets']));
     $this->assign('gapRows',        $gapRows);
-    $this->assign('gapRowsCount',   count($gapRows));
+    $this->assign('gapRowsCount',   $gapSummary['count']);
     $this->assign('gapMissedTotal', $gapMissedTotal);
 
     // Chart data (JSON for template interpolation)

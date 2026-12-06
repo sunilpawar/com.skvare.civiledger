@@ -14,8 +14,8 @@ class CRM_Civiledger_Page_CohortRetention extends CRM_Core_Page {
       ->addScriptFile('com.skvare.civiledger', 'js/civiledger.js');
 
     $filters = [
-      'cohort_from'       => CRM_Utils_Request::retrieve('cohort_from',       'String')  ?: date('Y-m', strtotime('-18 months')),
-      'cohort_to'         => CRM_Utils_Request::retrieve('cohort_to',         'String')  ?: date('Y-m', strtotime('-2 months')),
+      'cohort_from'       => CRM_Utils_Request::retrieve('cohort_from',       'String')  ?: substr(CRM_Civiledger_BAO_Utils::monthStart(18), 0, 7),
+      'cohort_to'         => CRM_Utils_Request::retrieve('cohort_to',         'String')  ?: substr(CRM_Civiledger_BAO_Utils::monthStart(2), 0, 7),
       'max_months'        => CRM_Utils_Request::retrieve('max_months',        'Integer') ?: 12,
       'financial_type_id' => CRM_Utils_Request::retrieve('financial_type_id', 'Integer') ?: '',
     ];

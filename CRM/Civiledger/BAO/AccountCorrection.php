@@ -62,6 +62,15 @@ class CRM_Civiledger_BAO_AccountCorrection {
       return ['success' => FALSE, 'message' => 'No changes detected — selected accounts match the original.'];
     }
 
+    // Enforce the period lock here as well as in the page, so no caller can bypass it.
+    if (!empty($original['trxn_date']) && CRM_Civiledger_BAO_PeriodClose::isTransactionLocked($original['trxn_date'])) {
+      $lock = CRM_Civiledger_BAO_PeriodClose::getActiveLock();
+      return [
+        'success' => FALSE,
+        'message' => "Transaction #{$trxnId} is in a locked period (locked before {$lock['lock_date']}).",
+      ];
+    }
+
     $tx = new CRM_Core_Transaction();
     try {
       // Step 1: reversal on old accounts (negative amount)
@@ -77,8 +86,9 @@ class CRM_Civiledger_BAO_AccountCorrection {
         self::linkToContribution($correctionId, $cid, (float) $original['total_amount']);
       }
 
-      // Step 4: existing civicrm_log entry
+      // Step 4: existing civicrm_log entry + structured correction log
       self::logCorrection($trxnId, $reversalId, $correctionId, $original, $finalFromId, $finalToId, $reason);
+      self::writeCorrectionLog($trxnId, $reversalId, $correctionId, $original, $finalFromId, $finalToId, $reason);
 
       // Step 5: central hash-chained audit log
       CRM_Civiledger_BAO_AuditLog::record(
@@ -93,7 +103,7 @@ class CRM_Civiledger_BAO_AccountCorrection {
           'old_to_account_id'   => $original['to_financial_account_id'],
           'new_from_account_id' => $finalFromId,
           'new_to_account_id'   => $finalToId,
-          'contribution_id'     => $original['contribution_id'] ?? NULL,
+          'contribution_id'     => !empty($original['contribution_id']) ? (int) $original['contribution_id'] : NULL,
           'reason'              => $reason,
         ]
       );
@@ -129,7 +139,7 @@ class CRM_Civiledger_BAO_AccountCorrection {
       5 => [$sign * (float) ($o['net_amount'] ?? 0), 'Float'],
       6 => [$o['currency'] ?? 'USD', 'String'],
       7 => [(int) ($o['is_payment'] ?? 0), 'Integer'],
-      8 => [$prefix . ($o['processor_ref'] ?? $o['id']), 'String'],
+      8 => [$prefix . (($o['processor_ref'] ?? '') !== '' ? $o['processor_ref'] : $o['id']), 'String'],
       9 => [(int) ($o['status_id'] ?? 1), 'Integer'],
       10 => [(int) ($o['payment_instrument_id'] ?? 0), 'Integer'],
       11 => [$o['check_number'] ?? '', 'String'],
@@ -142,6 +152,32 @@ class CRM_Civiledger_BAO_AccountCorrection {
       "INSERT INTO civicrm_entity_financial_trxn (entity_table, entity_id, financial_trxn_id, amount)
        VALUES ('civicrm_contribution', %1, %2, %3)",
       [1 => [$cid, 'Integer'], 2 => [$trxnId, 'Integer'], 3 => [$amount, 'Float']]
+    );
+  }
+
+  /**
+   * Row in civicrm_civiledger_correction_log (the table the extension installs for this).
+   */
+  private static function writeCorrectionLog(int $origId, int $revId, int $corId, array $o, int $newFrom, int $newTo, string $reason): void {
+    // Nullable integer columns are inlined (CRM_Core_DAO params cannot carry NULL).
+    $intOrNull = fn($v) => ($v === NULL || $v === '' || (int) $v === 0) ? 'NULL' : (string) (int) $v;
+    $oldFrom = $intOrNull($o['from_financial_account_id'] ?? NULL);
+    $oldTo   = $intOrNull($o['to_financial_account_id'] ?? NULL);
+    $nFrom   = $intOrNull($newFrom);
+    $nTo     = $intOrNull($newTo);
+    $userId  = $intOrNull(CRM_Core_Session::getLoggedInContactID());
+    CRM_Core_DAO::executeQuery(
+      "INSERT INTO civicrm_civiledger_correction_log
+         (financial_trxn_id, reversal_trxn_id, new_trxn_id,
+          old_from_account_id, old_to_account_id, new_from_account_id, new_to_account_id,
+          reason, corrected_by, corrected_date)
+       VALUES (%1, %2, %3, {$oldFrom}, {$oldTo}, {$nFrom}, {$nTo}, %4, {$userId}, NOW())",
+      [
+        1 => [$origId, 'Integer'],
+        2 => [$revId, 'Integer'],
+        3 => [$corId, 'Integer'],
+        4 => [$reason, 'String'],
+      ]
     );
   }
 
